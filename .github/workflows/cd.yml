@@ -1,0 +1,226 @@
+name: CD
+
+# Tự chạy sau khi workflow CI trên nhánh main THÀNH CÔNG; hoặc chạy tay (workflow_dispatch).
+# Luồng: build image → Trivy → push GHCR (tag = commit SHA) → SSH deploy → smoke test → rollback nếu lỗi.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      simulate_faulty_release:
+        description: 'DEMO: bật fault injection (500 ở mọi API nghiệp vụ) để chứng minh smoke test chặn release và rollback tự động'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: hospital
+  DEPLOY_DIR: /opt/hospital
+
+jobs:
+  prepare:
+    name: Chuẩn bị phiên bản
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.v.outputs.sha }}
+      tag: ${{ steps.v.outputs.tag }}
+      namespace: ${{ steps.v.outputs.namespace }}
+    steps:
+      - id: v
+        run: |
+          SHA="${{ github.event.workflow_run.head_sha || github.sha }}"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          # Tag = full commit SHA (40 ký tự), không dùng latest để deploy.
+          echo "tag=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "namespace=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+  build-scan-push:
+    name: Build, scan, push (${{ matrix.service }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        service:
+          - api-gateway
+          - patient-service
+          - doctor-service
+          - appointment-service
+          - examination-service
+          - billing-service
+          - notification-service
+    env:
+      IMAGE: ghcr.io/${{ needs.prepare.outputs.namespace }}/hospital-${{ matrix.service }}:${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # GHCR không hỗ trợ tag bất biến: pipeline tự đảm bảo bằng cách không bao giờ ghi đè tag đã có.
+      - name: Kiểm tra tag đã tồn tại
+        id: existing
+        run: |
+          if docker pull "$IMAGE"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::${IMAGE} đã tồn tại, dùng lại (vẫn quét lại), không push đè"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build image (load vào Docker cục bộ để quét trước khi push)
+        if: steps.existing.outputs.found != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: ${{ matrix.service }}/Dockerfile
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - name: Trivy scan (chặn HIGH/CRITICAL có bản vá)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: table
+          output: trivy-${{ matrix.service }}.txt
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+          version: v0.69.3
+          trivyignores: .trivyignore
+
+      - name: SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: cyclonedx
+          output: sbom-${{ matrix.service }}.cdx.json
+          scan-type: image
+          exit-code: '0'
+          version: v0.69.3
+
+      - name: Upload báo cáo bảo mật
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: security-${{ matrix.service }}
+          path: |
+            trivy-${{ matrix.service }}.txt
+            sbom-${{ matrix.service }}.cdx.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      # Chỉ push khi Trivy đạt (các bước trên đã fail job nếu không đạt).
+      - name: Push lên GHCR
+        if: steps.existing.outputs.found != 'true'
+        run: docker push "$IMAGE"
+
+      - name: Ghi lại digest
+        run: |
+          DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+          echo "- \`${{ matrix.service }}\`: \`${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy lên VPS
+    needs: [prepare, build-scan-push]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Cấu hình SSH (host key được ghim, không dùng StrictHostKeyChecking=no)
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<CONF
+          Host vps
+            HostName ${VPS_HOST}
+            User ${VPS_USER}
+            Port ${VPS_PORT:-22}
+            IdentityFile ~/.ssh/id_deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+          CONF
+
+      - name: Đồng bộ file triển khai (compose, scripts, cấu hình monitoring)
+        run: |
+          ssh vps "mkdir -p ${DEPLOY_DIR}"
+          rsync -az -e ssh docker-compose.yml docker-compose.observability.yml "vps:${DEPLOY_DIR}/"
+          rsync -az --delete -e ssh deploy/ "vps:${DEPLOY_DIR}/deploy/"
+          rsync -az --delete -e ssh observability/ "vps:${DEPLOY_DIR}/observability/"
+          ssh vps "chmod +x ${DEPLOY_DIR}/deploy/*.sh ${DEPLOY_DIR}/deploy/postgres/*.sh"
+
+      - name: Đăng nhập GHCR trên VPS
+        env:
+          GHCR_USER: ${{ secrets.GHCR_PULL_USER || github.actor }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN || secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | ssh vps "docker login ghcr.io -u '${GHCR_USER}' --password-stdin"
+
+      - name: Deploy + smoke test (tự rollback nếu lỗi)
+        env:
+          NAMESPACE: ${{ needs.prepare.outputs.namespace }}
+          FAULTY: ${{ inputs.simulate_faulty_release == true }}
+        run: |
+          FAULT_ENV=""
+          if [ "$FAULTY" = "true" ]; then
+            echo "::warning::DEMO: bật fault injection để mô phỏng release lỗi"
+            FAULT_ENV="APP_FAULT_ENABLED=true APP_FAULT_ERROR_RATE=1.0"
+          fi
+          ssh vps "cd ${DEPLOY_DIR} && IMAGE_NAMESPACE=${NAMESPACE} ${FAULT_ENV} ./deploy/deploy.sh deploy ${TAG}"
+
+      - name: Trạng thái release
+        if: always()
+        run: ssh vps "cd ${DEPLOY_DIR} && ./deploy/deploy.sh status" || true
+
+      - name: Tóm tắt
+        if: always()
+        run: |
+          {
+            echo "### Release"
+            echo "- Commit: \`${{ needs.prepare.outputs.sha }}\`"
+            echo "- Image tag: \`${TAG}\`"
+            echo "- Kết quả deploy: **${{ job.status }}**"
+          } >> "$GITHUB_STEP_SUMMARY"

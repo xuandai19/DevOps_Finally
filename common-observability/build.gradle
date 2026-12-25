@@ -1,0 +1,22 @@
+plugins {
+    id 'java-library'
+}
+
+dependencies {
+    // Observability dùng chung cho mọi service (kể cả gateway reactive)
+    api 'org.springframework.boot:spring-boot-starter-actuator'
+    api 'io.micrometer:micrometer-registry-prometheus'
+    api "net.logstash.logback:logstash-logback-encoder:${rootProject.ext.logstashEncoderVersion}"
+
+    // Chỉ cần lúc compile: service nào dùng thì tự khai báo dependency tương ứng.
+    // Các auto-configuration bên dưới có @ConditionalOnClass nên an toàn với gateway.
+    compileOnly 'org.springframework.boot:spring-boot-starter-web'
+    compileOnly 'org.springframework.boot:spring-boot-starter-validation'
+    compileOnly 'org.springframework.boot:spring-boot-starter-data-jpa'
+    compileOnly 'org.springframework.boot:spring-boot-starter-amqp'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-web'
+    testImplementation 'org.springframework.boot:spring-boot-starter-validation'
+    testImplementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+    testImplementation 'org.springframework.boot:spring-boot-starter-amqp'
+}

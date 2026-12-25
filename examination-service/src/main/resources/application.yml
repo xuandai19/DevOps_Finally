@@ -1,0 +1,24 @@
+spring:
+  application:
+    name: examination-service
+  config:
+    import: classpath:common-observability.yml
+  datasource:
+    url: jdbc:postgresql://localhost:5432/hospital?currentSchema=examination_svc
+    username: examination_svc
+
+server:
+  port: 8084
+
+management:
+  server:
+    port: 9084
+
+app:
+  idempotency:
+    enabled: false
+  clients:
+    appointment-url: http://localhost:8083
+  examination:
+    default-fee: 200000
+    currency: VND

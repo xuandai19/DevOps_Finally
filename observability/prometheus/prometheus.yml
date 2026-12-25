@@ -1,0 +1,58 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    system: hospital
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  # 7 service Spring Boot: scrape cổng quản trị riêng (không publish ra host) tại /actuator/prometheus.
+  - job_name: hospital-services
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['api-gateway:9080']
+        labels: {service: api-gateway}
+      - targets: ['patient-service:9081']
+        labels: {service: patient-service}
+      - targets: ['doctor-service:9082']
+        labels: {service: doctor-service}
+      - targets: ['appointment-service:9083']
+        labels: {service: appointment-service}
+      - targets: ['examination-service:9084']
+        labels: {service: examination-service}
+      - targets: ['billing-service:9085']
+        labels: {service: billing-service}
+      - targets: ['notification-service:9086']
+        labels: {service: notification-service}
+
+  - job_name: rabbitmq
+    static_configs:
+      - targets: ['rabbitmq:15692']
+
+  - job_name: postgres
+    static_configs:
+      - targets: ['postgres-exporter:9187']
+
+  - job_name: node
+    static_configs:
+      - targets: ['node-exporter:9100']
+
+  - job_name: containers
+    static_configs:
+      - targets: ['cadvisor:8080']
+
+  - job_name: fluent-bit
+    metrics_path: /api/v1/metrics/prometheus
+    static_configs:
+      - targets: ['fluent-bit:2020']
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ['localhost:9090']

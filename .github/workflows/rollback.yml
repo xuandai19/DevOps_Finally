@@ -1,0 +1,70 @@
+name: Rollback
+
+# Chạy tay: đưa production về một image tag cũ (mặc định: tag liền trước bản đang chạy).
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: 'Image tag (full commit SHA; release cũ dùng 12 ký tự) cần quay về. Để trống = bản trước đó.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+env:
+  DEPLOY_DIR: /opt/hospital
+
+jobs:
+  rollback:
+    name: Rollback production
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 20
+    steps:
+      - name: Kiểm tra định dạng tag
+        env:
+          TARGET: ${{ inputs.target_tag }}
+        run: |
+          if [ -n "$TARGET" ] && ! printf '%s' "$TARGET" | grep -Eq '^[A-Za-z0-9._-]{1,64}$'; then
+            echo "::error::target_tag không hợp lệ"
+            exit 1
+          fi
+
+      - name: Cấu hình SSH
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<CONF
+          Host vps
+            HostName ${VPS_HOST}
+            User ${VPS_USER}
+            Port ${VPS_PORT:-22}
+            IdentityFile ~/.ssh/id_deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          CONF
+
+      - name: Rollback
+        env:
+          TARGET: ${{ inputs.target_tag }}
+          NAMESPACE: ${{ github.repository_owner }}
+        run: |
+          NS="$(printf '%s' "$NAMESPACE" | tr '[:upper:]' '[:lower:]')"
+          ssh vps "cd ${DEPLOY_DIR} && IMAGE_NAMESPACE=${NS} ./deploy/deploy.sh rollback ${TARGET}"
+
+      - name: Trạng thái
+        if: always()
+        run: ssh vps "cd ${DEPLOY_DIR} && ./deploy/deploy.sh status" || true

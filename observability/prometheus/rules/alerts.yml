@@ -1,0 +1,100 @@
+groups:
+  - name: hospital-availability
+    rules:
+      - alert: ServiceDown
+        expr: up{job="hospital-services"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service {{ $labels.service }} ngừng phản hồi"
+          description: "Prometheus không scrape được {{ $labels.instance }} trong hơn 1 phút."
+
+      - alert: RabbitMQDown
+        expr: up{job="rabbitmq"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RabbitMQ ngừng phản hồi"
+          description: "Sự kiện bất đồng bộ (hóa đơn, thông báo) sẽ ứ đọng trong outbox cho tới khi RabbitMQ hoạt động lại."
+
+  - name: hospital-reliability
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum by (application) (rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[2m]))
+            /
+            sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[2m]))
+          ) > 0.05
+          and
+          sum by (application) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[2m])) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tỷ lệ lỗi 5xx của {{ $labels.application }} trên 5%"
+          description: "Tỷ lệ lỗi 5xx hiện tại: {{ $value | humanizePercentage }}."
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (application, le) (rate(http_server_requests_seconds_bucket{uri!~"/actuator.*"}[5m]))) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Độ trễ p95 của {{ $labels.application }} vượt 1 giây"
+          description: "p95 hiện tại: {{ $value | humanizeDuration }}."
+
+      - alert: DeadLetterQueueNotEmpty
+        expr: sum by (queue) (rabbitmq_queue_messages_ready{queue=~".*\\.dlq"}) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dead-letter queue {{ $labels.queue }} có message"
+          description: "Có {{ $value }} sự kiện xử lý thất bại sau khi hết số lần retry, cần kiểm tra log và xử lý."
+
+      - alert: OutboxPublishFailing
+        expr: sum by (application) (increase(hospital_outbox_failed_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} không phát được sự kiện sang RabbitMQ"
+          description: "Outbox đang thất bại liên tục; sự kiện vẫn an toàn trong DB và sẽ phát lại khi broker hồi phục."
+
+  - name: hospital-resources
+    rules:
+      - alert: JvmHeapUsageHigh
+        expr: |
+          sum by (application) (jvm_memory_used_bytes{area="heap"})
+          / sum by (application) (jvm_memory_max_bytes{area="heap"}) > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Heap JVM của {{ $labels.application }} trên 90%"
+          description: "Sử dụng heap: {{ $value | humanizePercentage }}."
+
+      - alert: HostMemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Server còn dưới 10% bộ nhớ khả dụng"
+          description: "Bộ nhớ khả dụng: {{ $value | humanizePercentage }}."
+
+      - alert: HostDiskAlmostFull
+        expr: |
+          node_filesystem_avail_bytes{mountpoint="/", fstype!~"tmpfs|overlay"}
+          / node_filesystem_size_bytes{mountpoint="/", fstype!~"tmpfs|overlay"} < 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ổ đĩa server còn dưới 10% dung lượng"
+          description: "Dung lượng còn lại: {{ $value | humanizePercentage }}."

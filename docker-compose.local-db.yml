@@ -1,0 +1,64 @@
+# Override cho máy dev: thêm PostgreSQL cục bộ thay cho PostgreSQL trên VPS.
+# Tạo .env từ .env.local.example (đã đặt sẵn DB_HOST=postgres, DB_SSLMODE=disable).
+# Chạy: docker compose -f docker-compose.yml -f docker-compose.local-db.yml --env-file .env up -d --wait
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: hospital-postgres
+    restart: unless-stopped
+    networks: [hospital]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Thiếu POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+      DB_NAME: ${DB_NAME:-hospital}
+      PATIENT_DB_PASSWORD: ${PATIENT_DB_PASSWORD:?}
+      DOCTOR_DB_PASSWORD: ${DOCTOR_DB_PASSWORD:?}
+      APPOINTMENT_DB_PASSWORD: ${APPOINTMENT_DB_PASSWORD:?}
+      EXAMINATION_DB_PASSWORD: ${EXAMINATION_DB_PASSWORD:?}
+      BILLING_DB_PASSWORD: ${BILLING_DB_PASSWORD:?}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?}
+      MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD:?}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/init-schemas.sh:/docker-entrypoint-initdb.d/10-init-schemas.sh:ro
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d hospital"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  patient-service:
+    depends_on:
+      postgres:
+        condition: service_healthy
+  doctor-service:
+    depends_on:
+      postgres:
+        condition: service_healthy
+  appointment-service:
+    depends_on:
+      postgres:
+        condition: service_healthy
+  examination-service:
+    depends_on:
+      postgres:
+        condition: service_healthy
+  billing-service:
+    depends_on:
+      postgres:
+        condition: service_healthy
+  notification-service:
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:

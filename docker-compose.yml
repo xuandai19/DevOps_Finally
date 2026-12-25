@@ -1,0 +1,294 @@
+# Stack ứng dụng. PostgreSQL chạy trên VPS riêng (kết nối qua biến môi trường DB_*), KHÔNG nằm trong file này.
+# Chạy:   docker compose --env-file .env up -d --wait
+# Gateway chỉ nên bind loopback ở production; Nginx/Caddy terminate HTTPS ở edge.
+# Monitor: thêm -f docker-compose.observability.yml (xem README).
+name: hospital
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    # 40 GB VPS: cap JSON logs at 10 MB/container. Fluent Bit ships the
+    # structured logs to Elasticsearch, so keeping larger local copies only
+    # consumes the small root disk.
+    max-size: "5m"
+    max-file: "2"
+
+x-java-service: &java-service
+  restart: unless-stopped
+  networks: [hospital]
+  stop_grace_period: 30s
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: *default-logging
+
+x-fault-env: &fault-env
+  APP_FAULT_ENABLED: ${APP_FAULT_ENABLED:-false}
+  APP_FAULT_ERROR_RATE: ${APP_FAULT_ERROR_RATE:-0.0}
+  APP_FAULT_DELAY_MS: ${APP_FAULT_DELAY_MS:-0}
+
+x-auth-env: &auth-env
+  INTERNAL_AUTH_SECRET: ${INTERNAL_AUTH_SECRET:?Thiếu INTERNAL_AUTH_SECRET}
+
+x-rabbit-env: &rabbit-env
+  SPRING_RABBITMQ_HOST: rabbitmq
+  SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USER:?Thiếu RABBITMQ_USER}
+  SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Thiếu RABBITMQ_PASSWORD}
+
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: hospital-rabbitmq
+    hostname: rabbitmq
+    restart: unless-stopped
+    networks: [hospital]
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Thiếu RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Thiếu RABBITMQ_PASSWORD}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./deploy/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./deploy/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-hospital.conf:ro
+    ports:
+      - "127.0.0.1:15673:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+    logging: *default-logging
+
+  patient-service:
+    <<: *java-service
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:?Thiếu IMAGE_NAMESPACE}/hospital-patient-service:${IMAGE_TAG:?Thiếu IMAGE_TAG}
+    build:
+      context: .
+      dockerfile: patient-service/Dockerfile
+    container_name: hospital-patient-service
+    environment:
+      <<: [*fault-env, *auth-env]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://${DB_HOST:?Thiếu DB_HOST}:${DB_PORT:-5432}/${DB_NAME:-hospital}?currentSchema=patient_svc&sslmode=${DB_SSLMODE:-require}
+      SPRING_DATASOURCE_USERNAME: patient_svc
+      SPRING_DATASOURCE_PASSWORD: ${PATIENT_DB_PASSWORD:?Thiếu PATIENT_DB_PASSWORD}
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9081/actuator/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 384M
+        reservations:
+          memory: 192M
+
+  doctor-service:
+    <<: *java-service
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:?Thiếu IMAGE_NAMESPACE}/hospital-doctor-service:${IMAGE_TAG:?Thiếu IMAGE_TAG}
+    build:
+      context: .
+      dockerfile: doctor-service/Dockerfile
+    container_name: hospital-doctor-service
+    environment:
+      <<: [*fault-env, *auth-env]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://${DB_HOST:?Thiếu DB_HOST}:${DB_PORT:-5432}/${DB_NAME:-hospital}?currentSchema=doctor_svc&sslmode=${DB_SSLMODE:-require}
+      SPRING_DATASOURCE_USERNAME: doctor_svc
+      SPRING_DATASOURCE_PASSWORD: ${DOCTOR_DB_PASSWORD:?Thiếu DOCTOR_DB_PASSWORD}
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9082/actuator/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 384M
+        reservations:
+          memory: 192M
+
+  appointment-service:
+    <<: *java-service
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:?Thiếu IMAGE_NAMESPACE}/hospital-appointment-service:${IMAGE_TAG:?Thiếu IMAGE_TAG}
+    build:
+      context: .
+      dockerfile: appointment-service/Dockerfile
+    container_name: hospital-appointment-service
+    environment:
+      <<: [*fault-env, *auth-env, *rabbit-env]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://${DB_HOST:?Thiếu DB_HOST}:${DB_PORT:-5432}/${DB_NAME:-hospital}?currentSchema=appointment_svc&sslmode=${DB_SSLMODE:-require}
+      SPRING_DATASOURCE_USERNAME: appointment_svc
+      SPRING_DATASOURCE_PASSWORD: ${APPOINTMENT_DB_PASSWORD:?Thiếu APPOINTMENT_DB_PASSWORD}
+      APP_CLIENTS_PATIENT_URL: http://patient-service:8081
+      APP_CLIENTS_DOCTOR_URL: http://doctor-service:8082
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9083/actuator/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.35"
+          memory: 448M
+        reservations:
+          memory: 256M
+
+  examination-service:
+    <<: *java-service
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:?Thiếu IMAGE_NAMESPACE}/hospital-examination-service:${IMAGE_TAG:?Thiếu IMAGE_TAG}
+    build:
+      context: .
+      dockerfile: examination-service/Dockerfile
+    container_name: hospital-examination-service
+    environment:
+      <<: [*fault-env, *auth-env, *rabbit-env]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://${DB_HOST:?Thiếu DB_HOST}:${DB_PORT:-5432}/${DB_NAME:-hospital}?currentSchema=examination_svc&sslmode=${DB_SSLMODE:-require}
+      SPRING_DATASOURCE_USERNAME: examination_svc
+      SPRING_DATASOURCE_PASSWORD: ${EXAMINATION_DB_PASSWORD:?Thiếu EXAMINATION_DB_PASSWORD}
+      APP_CLIENTS_APPOINTMENT_URL: http://appointment-service:8083
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9084/actuator/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 384M
+        reservations:
+          memory: 192M
+
+  billing-service:
+    <<: *java-service
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:?Thiếu IMAGE_NAMESPACE}/hospital-billing-service:${IMAGE_TAG:?Thiếu IMAGE_TAG}
+    build:
+      context: .
+      dockerfile: billing-service/Dockerfile
+    container_name: hospital-billing-service
+    environment:
+      <<: [*fault-env, *auth-env, *rabbit-env]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://${DB_HOST:?Thiếu DB_HOST}:${DB_PORT:-5432}/${DB_NAME:-hospital}?currentSchema=billing_svc&sslmode=${DB_SSLMODE:-require}
+      SPRING_DATASOURCE_USERNAME: billing_svc
+      SPRING_DATASOURCE_PASSWORD: ${BILLING_DB_PASSWORD:?Thiếu BILLING_DB_PASSWORD}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9085/actuator/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 384M
+        reservations:
+          memory: 192M
+
+  notification-service:
+    <<: *java-service
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:?Thiếu IMAGE_NAMESPACE}/hospital-notification-service:${IMAGE_TAG:?Thiếu IMAGE_TAG}
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    container_name: hospital-notification-service
+    environment:
+      <<: [*fault-env, *auth-env, *rabbit-env]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://${DB_HOST:?Thiếu DB_HOST}:${DB_PORT:-5432}/${DB_NAME:-hospital}?currentSchema=notification_svc&sslmode=${DB_SSLMODE:-require}
+      SPRING_DATASOURCE_USERNAME: notification_svc
+      SPRING_DATASOURCE_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?Thiếu NOTIFICATION_DB_PASSWORD}
+      ALERT_WEBHOOK_SECRET: ${ALERT_WEBHOOK_SECRET:?Thiếu ALERT_WEBHOOK_SECRET}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9086/actuator/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 384M
+        reservations:
+          memory: 192M
+
+  api-gateway:
+    <<: *java-service
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:?Thiếu IMAGE_NAMESPACE}/hospital-api-gateway:${IMAGE_TAG:?Thiếu IMAGE_TAG}
+    build:
+      context: .
+      dockerfile: api-gateway/Dockerfile
+    container_name: hospital-api-gateway
+    environment:
+      <<: [*fault-env, *auth-env]
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:?Thiếu GATEWAY_API_KEY}
+      GATEWAY_USER_TOKEN_SECRET: ${GATEWAY_USER_TOKEN_SECRET:?Thiếu GATEWAY_USER_TOKEN_SECRET}
+      PATIENT_SERVICE_URL: http://patient-service:8081
+      DOCTOR_SERVICE_URL: http://doctor-service:8082
+      APPOINTMENT_SERVICE_URL: http://appointment-service:8083
+      EXAMINATION_SERVICE_URL: http://examination-service:8084
+      BILLING_SERVICE_URL: http://billing-service:8085
+      NOTIFICATION_SERVICE_URL: http://notification-service:8086
+    ports:
+      - "${GATEWAY_BIND_ADDR:-127.0.0.1}:${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      patient-service:
+        condition: service_healthy
+      doctor-service:
+        condition: service_healthy
+      appointment-service:
+        condition: service_healthy
+      examination-service:
+        condition: service_healthy
+      billing-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9080/actuator/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.30"
+          memory: 384M
+        reservations:
+          memory: 192M
+
+networks:
+  hospital:
+    name: hospital-net
+
+volumes:
+  rabbitmq-data:

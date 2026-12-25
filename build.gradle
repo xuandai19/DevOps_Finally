@@ -1,0 +1,129 @@
+plugins {
+    id 'org.springframework.boot' version '3.4.5' apply false
+    id 'io.spring.dependency-management' version '1.1.7' apply false
+}
+
+ext {
+    springBootVersion = '3.4.5'
+    springCloudVersion = '2024.0.1'
+    logstashEncoderVersion = '8.0'
+    checkstyleVersion = '10.21.4'
+    jacocoVersion = '0.8.12'
+}
+
+subprojects {
+    apply plugin: 'java'
+    apply plugin: 'io.spring.dependency-management'
+    apply plugin: 'checkstyle'
+    apply plugin: 'jacoco'
+
+    group = 'com.hospital'
+    version = '1.0.0'
+
+    repositories {
+        mavenCentral()
+    }
+
+    java {
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
+    }
+
+    dependencyManagement {
+        imports {
+            mavenBom "org.springframework.boot:spring-boot-dependencies:${rootProject.ext.springBootVersion}"
+            mavenBom "org.springframework.cloud:spring-cloud-dependencies:${rootProject.ext.springCloudVersion}"
+        }
+    }
+
+    dependencies {
+        testImplementation 'org.springframework.boot:spring-boot-starter-test'
+        testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    }
+
+    tasks.withType(JavaCompile).configureEach {
+        options.encoding = 'UTF-8'
+        options.release = 21
+        options.compilerArgs += ['-parameters']
+    }
+
+    // Unit test: loại các test gắn tag "integration" (cần Docker/Testcontainers).
+    test {
+        useJUnitPlatform {
+            excludeTags 'integration'
+        }
+        testLogging {
+            events 'failed', 'skipped'
+            exceptionFormat 'full'
+        }
+        finalizedBy jacocoTestReport
+    }
+
+    // Integration test: chỉ chạy các test gắn tag "integration".
+    tasks.register('integrationTest', Test) {
+        description = 'Chạy integration test (Testcontainers: PostgreSQL + RabbitMQ).'
+        group = 'verification'
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        useJUnitPlatform {
+            includeTags 'integration'
+        }
+        testLogging {
+            events 'failed', 'skipped'
+            exceptionFormat 'full'
+        }
+        shouldRunAfter test
+    }
+
+    jacoco {
+        toolVersion = rootProject.ext.jacocoVersion
+    }
+
+    jacocoTestReport {
+        dependsOn test
+        reports {
+            xml.required = true
+            html.required = true
+        }
+    }
+
+    // Cổng coverage: chỉ tính các lớp nghiệp vụ/bảo mật có unit test (DTO, config, repository, client và
+    // lớp chỉ kiểm bằng integration test không tính). Thêm test cho lớp mới thì bổ sung vào danh sách.
+    jacocoTestCoverageVerification {
+        dependsOn test
+        classDirectories.setFrom(files(sourceSets.main.output.classesDirs.files.collect { dir ->
+            fileTree(dir: dir, include: [
+                    'com/hospital/common/security/**',
+                    'com/hospital/common/outbox/OutboxRelay*',
+                    'com/hospital/gateway/filter/**',
+                    'com/hospital/appointment/domain/Appointment.class',
+                    'com/hospital/appointment/service/AppointmentWriter*',
+                    'com/hospital/billing/domain/Invoice.class',
+                    'com/hospital/billing/service/InvoiceService*',
+                    'com/hospital/doctor/domain/SlotCalculator*',
+                    'com/hospital/doctor/domain/WorkSchedule*',
+                    'com/hospital/doctor/service/DoctorService*',
+                    'com/hospital/examination/service/ExaminationService*',
+                    'com/hospital/notification/service/**',
+                    'com/hospital/notification/web/AlertWebhookController*',
+                    'com/hospital/patient/service/PatientService*',
+            ])
+        }))
+        violationRules {
+            rule {
+                limit {
+                    counter = 'LINE'
+                    value = 'COVEREDRATIO'
+                    minimum = 0.60
+                }
+            }
+        }
+    }
+    check.dependsOn jacocoTestCoverageVerification
+
+    checkstyle {
+        toolVersion = rootProject.ext.checkstyleVersion
+        configFile = rootProject.file('config/checkstyle/checkstyle.xml')
+        maxWarnings = 0
+    }
+}

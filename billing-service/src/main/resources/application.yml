@@ -1,0 +1,15 @@
+spring:
+  application:
+    name: billing-service
+  config:
+    import: classpath:common-observability.yml
+  datasource:
+    url: jdbc:postgresql://localhost:5432/hospital?currentSchema=billing_svc
+    username: billing_svc
+
+server:
+  port: 8085
+
+management:
+  server:
+    port: 9085

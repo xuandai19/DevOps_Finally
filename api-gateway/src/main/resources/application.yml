@@ -1,0 +1,63 @@
+spring:
+  application:
+    name: api-gateway
+  config:
+    import: classpath:common-observability.yml
+  cloud:
+    gateway:
+      httpclient:
+        connect-timeout: 2000
+        response-timeout: 10s
+      default-filters:
+        # Retry có giới hạn (tối đa 2 lần thử lại) CHỈ cho GET (idempotent) khi service lỗi tạm thời.
+        # POST/PUT không bao giờ bị gateway retry để tránh thực thi lặp.
+        - name: Retry
+          args:
+            retries: 2
+            methods: GET
+            statuses: BAD_GATEWAY,SERVICE_UNAVAILABLE,GATEWAY_TIMEOUT
+            backoff:
+              firstBackoff: 100ms
+              maxBackoff: 500ms
+              factor: 2
+              basedOnPreviousValue: false
+      routes:
+        - id: patient-service
+          uri: ${PATIENT_SERVICE_URL:http://localhost:8081}
+          predicates:
+            - Path=/api/patients/**
+        - id: doctor-service
+          uri: ${DOCTOR_SERVICE_URL:http://localhost:8082}
+          predicates:
+            - Path=/api/doctors/**
+        - id: appointment-service
+          uri: ${APPOINTMENT_SERVICE_URL:http://localhost:8083}
+          predicates:
+            - Path=/api/appointments/**
+        - id: examination-service
+          uri: ${EXAMINATION_SERVICE_URL:http://localhost:8084}
+          predicates:
+            - Path=/api/examinations/**
+        - id: billing-service
+          uri: ${BILLING_SERVICE_URL:http://localhost:8085}
+          predicates:
+            - Path=/api/invoices/**
+        - id: notification-service
+          uri: ${NOTIFICATION_SERVICE_URL:http://localhost:8086}
+          predicates:
+            - Path=/api/notifications/**
+
+server:
+  port: 8080
+
+management:
+  server:
+    port: 9080
+
+gateway:
+  security:
+    # Không có fallback: thiếu biến môi trường thì gateway không khởi động. Giá trị rỗng/CHANGE_ME của
+    # GATEWAY_API_KEY khiến mọi request bị từ chối.
+    api-key: ${GATEWAY_API_KEY}
+    # Secret ký token người dùng (tối thiểu 32 ký tự).
+    user-token-secret: ${GATEWAY_USER_TOKEN_SECRET}

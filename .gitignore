@@ -1,0 +1,21 @@
+# Build
+.gradle/
+build/
+out/
+*.class
+*.log
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Environment files may contain credentials. Ignore all runtime env files;
+# only the two sanitized, non-secret templates are intentionally versioned.
+.env
+.env.*
+!.env.local.example
+!.env.vps.example
+*.pem
+id_*

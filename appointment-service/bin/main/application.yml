@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: appointment-service
+  config:
+    import: classpath:common-observability.yml
+  datasource:
+    url: jdbc:postgresql://localhost:5432/hospital?currentSchema=appointment_svc
+    username: appointment_svc
+
+server:
+  port: 8083
+
+management:
+  server:
+    port: 9083
+
+app:
+  clients:
+    patient-url: http://localhost:8081
+    doctor-url: http://localhost:8082

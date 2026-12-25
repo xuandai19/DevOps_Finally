@@ -1,0 +1,24 @@
+spring:
+  application:
+    name: notification-service
+  config:
+    import: classpath:common-observability.yml
+  datasource:
+    url: jdbc:postgresql://localhost:5432/hospital?currentSchema=notification_svc
+    username: notification_svc
+
+server:
+  port: 8086
+
+management:
+  server:
+    port: 9086
+
+app:
+  # Service này chỉ tiêu thụ sự kiện, không phát sự kiện và không nhận Idempotency-Key qua REST.
+  idempotency:
+    enabled: false
+  outbox:
+    enabled: false
+  alerts:
+    webhook-secret: ${ALERT_WEBHOOK_SECRET}

@@ -1,0 +1,3 @@
+com.hospital.common.autoconfigure.ObservabilityWebAutoConfiguration
+com.hospital.common.autoconfigure.ObservabilityDataAutoConfiguration
+com.hospital.common.autoconfigure.ObservabilityMessagingAutoConfiguration

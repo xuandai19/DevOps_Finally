@@ -1,0 +1,19 @@
+# Source-control and build artifacts
+.git
+.github
+.gradle
+**/build
+**/.gradle
+.idea
+
+# Documentation/deployment assets are mounted or provisioned separately
+*.md
+docs
+observability
+deploy
+docker-compose*.yml
+
+# Never send actual env files or even sanitized templates into Docker build context.
+# Runtime configuration is injected by Docker Compose from the host-side .env.
+.env
+.env.*

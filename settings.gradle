@@ -1,0 +1,10 @@
+rootProject.name = 'hospital-management'
+
+// Chỉ include module nào có thư mục thật: cho phép Docker build từng service
+// mà không cần copy toàn bộ monorepo.
+['common-observability', 'api-gateway', 'patient-service', 'doctor-service',
+ 'appointment-service', 'examination-service', 'billing-service', 'notification-service'].each { name ->
+    if (file(name).directory) {
+        include name
+    }
+}

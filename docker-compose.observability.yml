@@ -1,0 +1,282 @@
+# Stack giám sát: Prometheus + Alertmanager + Grafana (metrics) và Fluent Bit + Elasticsearch + Kibana (logs).
+# Luôn chạy chung với docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml --env-file .env up -d
+# Ghi chú: yêu cầu trên host  sudo sysctl -w vm.max_map_count=262144  (Elasticsearch).
+# Cô lập: mọi UI chỉ bind 127.0.0.1 (truy cập qua SSH tunnel; không cấu hình để mở ra ngoài được).
+# Elasticsearch chỉ nằm trên mạng "logs" (internal), service ứng dụng không truy cập được.
+name: hospital
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "2"
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: hospital-prometheus
+    restart: unless-stopped
+    networks: [hospital]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Hard size cap is essential on the 40 GB root disk; time is a
+      # secondary cap so inactive installations do not retain data forever.
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=512MB
+      - --web.enable-lifecycle
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9090/-/healthy"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 192M
+    logging: *default-logging
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: hospital-alertmanager
+    restart: unless-stopped
+    networks: [hospital]
+    secrets:
+      - alert_webhook_secret
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./observability/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9093/-/healthy"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+          memory: 64M
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: hospital-grafana
+    restart: unless-stopped
+    networks: [hospital]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Thiếu GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/overview.json
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 128M
+    logging: *default-logging
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: hospital-node-exporter
+    restart: unless-stopped
+    networks: [hospital]
+    pid: host
+    command:
+      - --path.rootfs=/host
+    volumes:
+      - /:/host:ro,rslave
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 32M
+    logging: *default-logging
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: hospital-cadvisor
+    restart: unless-stopped
+    networks: [hospital]
+    # Mặc định TẮT. Bật bằng COMPOSE_PROFILES=cadvisor trong .env khi chấp nhận rủi ro container privileged
+    # (đọc được cgroup/Docker của host). Không publish cổng. Khi tắt, panel theo container để trống.
+    profiles: ["cadvisor"]
+    privileged: true
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=15s
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+          memory: 96M
+    logging: *default-logging
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    container_name: hospital-postgres-exporter
+    restart: unless-stopped
+    networks: [hospital]
+    environment:
+      # Mật khẩu chứa ký tự đặc biệt phải được URL-encode.
+      DATA_SOURCE_NAME: postgresql://hospital_monitor:${MONITOR_DB_PASSWORD:?Thiếu MONITOR_DB_PASSWORD}@${DB_HOST:?Thiếu DB_HOST}:${DB_PORT:-5432}/${DB_NAME:-hospital}?sslmode=${DB_SSLMODE:-require}
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 32M
+    logging: *default-logging
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    container_name: hospital-elasticsearch
+    restart: unless-stopped
+    networks: [logs]
+    environment:
+      discovery.type: single-node
+      # Demo/đồ án: xpack security TẮT, bù lại ES chỉ ở mạng internal "logs" và không publish cổng.
+      # Trước khi dùng thật: bật xpack.security, đặt ELASTIC_PASSWORD, cấu hình tài khoản cho Kibana/Fluent Bit.
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms384m -Xmx384m
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.35"
+          memory: 768M
+    logging: *default-logging
+
+  es-setup:
+    image: curlimages/curl:8.10.1
+    container_name: hospital-es-setup
+    restart: "no"
+    networks: [logs]
+    entrypoint: ["sh", "/setup.sh"]
+    volumes:
+      - ./observability/elasticsearch/setup.sh:/setup.sh:ro
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    logging: *default-logging
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.3
+    container_name: hospital-kibana
+    restart: unless-stopped
+    # "hospital" để publish được cổng 127.0.0.1, "logs" để tới Elasticsearch.
+    networks: [hospital, logs]
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      TELEMETRY_ENABLED: "false"
+    ports:
+      - "127.0.0.1:5601:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:5601/api/status | grep -q '\"level\":\"available\"' || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.35"
+          memory: 512M
+    logging: *default-logging
+
+  kibana-setup:
+    image: curlimages/curl:8.10.1
+    container_name: hospital-kibana-setup
+    restart: "no"
+    networks: [hospital]
+    entrypoint: ["sh", "/setup.sh"]
+    volumes:
+      - ./observability/kibana/setup.sh:/setup.sh:ro
+    depends_on:
+      kibana:
+        condition: service_healthy
+    logging: *default-logging
+
+  fluent-bit:
+    image: fluent/fluent-bit:3.1.9
+    container_name: hospital-fluent-bit
+    restart: unless-stopped
+    networks: [hospital, logs]
+    # Cần root để đọc /var/lib/docker/containers (chỉ mount read-only).
+    user: "0:0"
+    environment:
+      DEPLOY_ENV: ${DEPLOY_ENV:-production}
+    volumes:
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ./observability/fluent-bit/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - ./observability/fluent-bit/parsers.conf:/fluent-bit/etc/parsers.conf:ro
+      - fluent-bit-state:/var/lib/fluent-bit
+    depends_on:
+      es-setup:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          cpus: "0.10"
+          memory: 64M
+    logging: *default-logging
+
+networks:
+  hospital:
+    name: hospital-net
+  logs:
+    name: hospital-logs
+    internal: true
+
+secrets:
+  alert_webhook_secret:
+    environment: ALERT_WEBHOOK_SECRET
+
+volumes:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:
+  elasticsearch-data:
+  fluent-bit-state:

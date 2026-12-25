@@ -1,0 +1,23 @@
+spring:
+  application:
+    name: doctor-service
+  config:
+    import: classpath:common-observability.yml
+  datasource:
+    # Mỗi service dùng schema + role riêng trên PostgreSQL (VPS). Mật khẩu chỉ lấy từ biến môi trường
+    # SPRING_DATASOURCE_PASSWORD; URL/username có thể ghi đè bằng SPRING_DATASOURCE_URL / _USERNAME.
+    url: jdbc:postgresql://localhost:5432/hospital?currentSchema=doctor_svc
+    username: doctor_svc
+
+server:
+  port: 8082
+
+management:
+  server:
+    port: 9082
+
+app:
+  idempotency:
+    enabled: false
+  outbox:
+    enabled: false

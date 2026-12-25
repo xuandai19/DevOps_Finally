@@ -1,0 +1,2 @@
+# Danh sách CVE được chấp nhận rủi ro (mỗi dòng một ID, kèm lý do + hạn xem lại).
+# Mặc định để trống: pipeline chặn mọi lỗ hổng HIGH/CRITICAL có bản vá.
