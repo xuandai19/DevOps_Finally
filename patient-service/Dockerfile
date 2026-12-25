@@ -2,7 +2,7 @@
 # Build context: thư mục gốc monorepo (docker build -f patient-service/Dockerfile .)
 
 # ---- Stage 1: build bằng JDK 21 + Gradle wrapper ----
-FROM eclipse-temurin:21-jdk-alpine AS build
+FROM eclipse-temurin:25-jdk-alpine AS build
 WORKDIR /workspace
 COPY gradlew settings.gradle build.gradle gradle.properties ./
 COPY gradle ./gradle
@@ -14,7 +14,7 @@ RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
     && ./gradlew --no-daemon :patient-service:bootJar -x test -x checkstyleMain -x checkstyleTest
 
 # ---- Stage 2: runtime chỉ gồm JRE, chạy bằng user không phải root ----
-FROM eclipse-temurin:21-jre-alpine AS runtime
+FROM eclipse-temurin:25-jre-alpine AS runtime
 RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app -H -h /app -s /sbin/nologin app
 WORKDIR /app
 COPY --from=build --chown=app:app /workspace/patient-service/build/libs/app.jar /app/app.jar
